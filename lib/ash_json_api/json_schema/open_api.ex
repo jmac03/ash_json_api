@@ -54,8 +54,6 @@ if Code.ensure_loaded?(OpenApiSpex) do
       Tag
     }
 
-    require Logger
-
     @typep content_type_format() :: :json | :multipart
     @typep acc() :: map()
 
@@ -403,7 +401,11 @@ if Code.ensure_loaded?(OpenApiSpex) do
           type: %Schema{type: :string},
           id: %{type: :string},
           attributes: attributes_schema,
-          relationships: relationships(resource)
+          relationships: relationships(resource),
+          meta: %Schema{
+            type: :object,
+            additionalProperties: true
+          }
         },
         additionalProperties: false
       }
@@ -427,22 +429,24 @@ if Code.ensure_loaded?(OpenApiSpex) do
           description: "An attributes object for a #{AshJsonApi.Resource.Info.type(resource)}",
           type: :object,
           properties: properties,
-          required: required_attributes(resource),
+          required: AshJsonApi.JsonSchema.required_fields(resource, fields),
           additionalProperties: false
         }
-        |> add_null_for_non_required()
+        |> add_null_for_nullable(AshJsonApi.JsonSchema.non_nil_fields(resource))
 
       {schema, acc}
     end
 
-    defp required_attributes(resource) do
-      resource
-      |> Ash.Resource.Info.public_attributes()
-      |> filter_shown_fields(resource)
-      |> Enum.reject(&(&1.allow_nil? || AshJsonApi.Resource.only_primary_key?(resource, &1.name)))
-      |> Enum.map(fn attr ->
-        AshJsonApi.Resource.Info.field_to_json_key(resource, attr.name)
-      end)
+    # The object schema of an embedded resource, or of a struct that is an
+    # instance of a resource. It holds the fields that resource returns by default.
+    defp embedded_resource_schema(resource, properties) do
+      %Schema{
+        type: :object,
+        additionalProperties: false,
+        properties: properties,
+        required: AshJsonApi.JsonSchema.required_fields(resource)
+      }
+      |> add_null_for_nullable(AshJsonApi.JsonSchema.non_nil_fields(resource))
     end
 
     @spec resource_attributes(
@@ -641,6 +645,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
         type: :array,
         items: schema
       }
+      |> with_array_length_constraints(attr)
       |> with_attribute_description(attr)
       |> then(&{&1, acc})
     end
@@ -711,7 +716,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
           {schema, acc} =
             resource_write_attribute_type(fake_attr, resource, action_type, acc, format)
 
-          {[schema | list], acc}
+          {[put_union_tag_property(schema, config) | list], acc}
         end)
 
       schema_with_description =
@@ -719,6 +724,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
           "anyOf" => Enum.reverse(subtypes)
         }
         |> unwrap_any_of()
+        |> put_union_discriminator(constraints[:types])
         |> with_attribute_description(attr)
 
       {schema_with_description, acc}
@@ -798,12 +804,12 @@ if Code.ensure_loaded?(OpenApiSpex) do
       )
     end
 
-    defp resource_attribute_type(%{type: Ash.Type.String}, _resource, acc, _format) do
-      {%Schema{type: :string}, acc}
+    defp resource_attribute_type(%{type: Ash.Type.String} = attr, _resource, acc, _format) do
+      {with_string_length_constraints(%Schema{type: :string}, attr), acc}
     end
 
-    defp resource_attribute_type(%{type: Ash.Type.CiString}, _resource, acc, _format) do
-      {%Schema{type: :string}, acc}
+    defp resource_attribute_type(%{type: Ash.Type.CiString} = attr, _resource, acc, _format) do
+      {with_string_length_constraints(%Schema{type: :string}, attr), acc}
     end
 
     defp resource_attribute_type(%{type: Ash.Type.Boolean}, _resource, acc, _format) do
@@ -814,8 +820,8 @@ if Code.ensure_loaded?(OpenApiSpex) do
       {%Schema{type: :string}, acc}
     end
 
-    defp resource_attribute_type(%{type: Ash.Type.Integer}, _resource, acc, _format) do
-      {%Schema{type: :integer}, acc}
+    defp resource_attribute_type(%{type: Ash.Type.Integer} = attr, _resource, acc, _format) do
+      {with_numeric_constraints(%Schema{type: :integer}, attr), acc}
     end
 
     defp resource_attribute_type(
@@ -858,8 +864,8 @@ if Code.ensure_loaded?(OpenApiSpex) do
       end
     end
 
-    defp resource_attribute_type(%{type: Ash.Type.Float}, _resource, acc, _format) do
-      {%Schema{type: :number, format: :float}, acc}
+    defp resource_attribute_type(%{type: Ash.Type.Float} = attr, _resource, acc, _format) do
+      {with_numeric_constraints(%Schema{type: :number, format: :float}, attr), acc}
     end
 
     defp resource_attribute_type(%{type: Ash.Type.Date}, _resource, acc, _format) do
@@ -952,7 +958,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
             |> Map.put(:description, config[:description] || nil)
 
           {schema, acc} = resource_attribute_type(fake_attr, resource, acc, format)
-          {[schema | types], acc}
+          {[put_union_tag_property(schema, config) | types], acc}
         end)
 
       result =
@@ -960,6 +966,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
           "anyOf" => Enum.reverse(subtypes)
         }
         |> unwrap_any_of()
+        |> put_union_discriminator(constraints[:types])
         |> with_attribute_description(attr)
 
       {result, acc}
@@ -978,10 +985,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
           format
         )
 
-      {%Schema{
-         type: :array,
-         items: items_schema
-       }, acc}
+      {with_array_length_constraints(%Schema{type: :array, items: items_schema}, attr), acc}
     end
 
     defp resource_attribute_type(
@@ -1017,14 +1021,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
                 {properties, final_acc} =
                   resource_attributes(instance_of, nil, format, new_acc, false)
 
-                resource_schema =
-                  %Schema{
-                    type: :object,
-                    additionalProperties: false,
-                    properties: properties,
-                    required: required_attributes(instance_of)
-                  }
-                  |> add_null_for_non_required()
+                resource_schema = embedded_resource_schema(instance_of, properties)
 
                 # Add to schemas map
                 final_acc = %{
@@ -1052,14 +1049,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
               {properties, final_acc} =
                 resource_attributes(instance_of, nil, format, new_acc, false)
 
-              schema =
-                %Schema{
-                  type: :object,
-                  additionalProperties: false,
-                  properties: properties,
-                  required: required_attributes(instance_of)
-                }
-                |> add_null_for_non_required()
+              schema = embedded_resource_schema(instance_of, properties)
 
               {schema, final_acc}
             end
@@ -1079,14 +1069,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
         AshJsonApi.JsonSchema.embedded?(type) ->
           {properties, acc} = resource_attributes(type, nil, format, acc, false)
 
-          %Schema{
-            type: :object,
-            additionalProperties: false,
-            properties: properties,
-            required: required_attributes(type)
-          }
-          |> add_null_for_non_required()
-          |> then(&{&1, acc})
+          {embedded_resource_schema(type, properties), acc}
 
         function_exported?(type, :json_schema, 1) ->
           {type.json_schema(constraints), acc}
@@ -1112,6 +1095,59 @@ if Code.ensure_loaded?(OpenApiSpex) do
           {%Schema{}, acc}
       end
     end
+
+    # Documents an attribute's or argument's constraints in its schema. The
+    # generated document is OpenAPI 3.0, so exclusive bounds are booleans
+    # alongside `minimum`/`maximum`. Decimals are documented as strings, so
+    # their bounds are left out.
+    defp with_numeric_constraints(schema, attr) do
+      constraints = Map.get(attr, :constraints) || []
+
+      schema
+      |> put_bound(
+        :minimum,
+        :exclusiveMinimum,
+        constraints[:min],
+        constraints[:greater_than],
+        &>=/2
+      )
+      |> put_bound(:maximum, :exclusiveMaximum, constraints[:max], constraints[:less_than], &<=/2)
+    end
+
+    defp put_bound(schema, _key, _exclusive_key, nil, nil, _tighter?), do: schema
+
+    defp put_bound(schema, key, exclusive_key, inclusive, exclusive, tighter?) do
+      if exclusive && (is_nil(inclusive) || tighter?.(exclusive, inclusive)) do
+        schema |> Map.put(key, exclusive) |> Map.put(exclusive_key, true)
+      else
+        Map.put(schema, key, inclusive)
+      end
+    end
+
+    # OpenAPI counts string length in characters, so lengths counted in bytes
+    # can't be expressed
+    defp with_string_length_constraints(schema, attr) do
+      constraints = Map.get(attr, :constraints) || []
+
+      if constraints[:length_count] == :bytes do
+        schema
+      else
+        schema
+        |> put_if_present(:minLength, constraints[:min_length])
+        |> put_if_present(:maxLength, constraints[:max_length])
+      end
+    end
+
+    defp with_array_length_constraints(schema, attr) do
+      constraints = Map.get(attr, :constraints) || []
+
+      schema
+      |> put_if_present(:minItems, constraints[:min_length])
+      |> put_if_present(:maxItems, constraints[:max_length])
+    end
+
+    defp put_if_present(schema, _key, nil), do: schema
+    defp put_if_present(schema, key, value), do: Map.put(schema, key, value)
 
     defp embedded_type_input(
            %{type: embedded_resource} = attribute,
@@ -1314,10 +1350,54 @@ if Code.ensure_loaded?(OpenApiSpex) do
       end
     end
 
+    defp put_union_tag_property(
+           %Schema{type: :object, properties: properties} = schema,
+           config
+         )
+         when is_map(properties) do
+      tag = config[:tag]
+      tag_value = config[:tag_value]
+
+      if tag && !is_nil(tag_value) do
+        tag = to_string(tag)
+
+        %{
+          schema
+          | properties:
+              Map.put(properties, tag, %Schema{type: :string, enum: [to_string(tag_value)]}),
+            required: Enum.uniq([tag | schema.required || []])
+        }
+      else
+        schema
+      end
+    end
+
+    defp put_union_tag_property(schema, _config), do: schema
+
+    defp put_union_discriminator(%{"anyOf" => options} = schema, types) do
+      tags =
+        types
+        |> Enum.map(fn {_name, config} -> !is_nil(config[:tag_value]) && config[:tag] end)
+        |> Enum.uniq()
+
+      with [tag] when tag not in [nil, false] <- tags,
+           tag = to_string(tag),
+           true <- Enum.all?(options, &match?(%Schema{properties: %{^tag => _}}, &1)) do
+        Map.put(schema, "discriminator", %{"propertyName" => tag})
+      else
+        _ -> schema
+      end
+    end
+
+    defp put_union_discriminator(schema, _types), do: schema
+
     defp unwrap_any_of(%{"anyOf" => options} = schema) do
       {options_remaining, options_to_add} =
         Enum.reduce(options, {[], []}, fn schema, {options, to_add} ->
           case schema do
+            %{"anyOf" => _, "discriminator" => _} = schema ->
+              {[schema | options], to_add}
+
             %{"anyOf" => _} = schema ->
               case unwrap_any_of(schema) do
                 %{"anyOf" => nested_options} ->
@@ -1390,21 +1470,9 @@ if Code.ensure_loaded?(OpenApiSpex) do
       end)
       |> Map.new(fn rel ->
         data = resource_relationship_field_data(resource, rel)
-        links = resource_relationship_link_data(resource, rel)
 
-        object =
-          if links do
-            %Schema{properties: %{data: data, links: links}}
-          else
-            %Schema{properties: %{data: data}}
-          end
-
-        {rel.name, object}
+        {rel.name, %Schema{properties: %{data: data}}}
       end)
-    end
-
-    defp resource_relationship_link_data(_resource, _rel) do
-      nil
     end
 
     @spec resource_relationship_field_data(
@@ -1849,7 +1917,9 @@ if Code.ensure_loaded?(OpenApiSpex) do
 
               {[
                  %Parameter{
-                   name: matching_route_param || to_string(argument_or_attribute.name),
+                   name:
+                     matching_route_param ||
+                       query_param_name(to_string(argument_or_attribute.name), schema),
                    in: location,
                    description: argument_or_attribute.description,
                    required: location == :path || !argument_or_attribute.allow_nil?,
@@ -2133,7 +2203,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
         (AshJsonApi.Resource.Info.default_fields(resource) ||
            Enum.map(Ash.Resource.Info.public_attributes(resource), & &1.name))
         |> Enum.filter(&show_field?(resource, &1))
-        |> Enum.join(",")
+        |> Enum.map_join(",", &AshJsonApi.Resource.Info.field_to_json_key(resource, &1))
 
       %Parameter{
         name: :fields,
@@ -2222,7 +2292,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
           end
 
         param = %Parameter{
-          name: matching_route_param || json_key,
+          name: matching_route_param || query_param_name(json_key, schema),
           in: location,
           description: argument.description,
           required: location == :path || !argument.allow_nil?,
@@ -2233,6 +2303,17 @@ if Code.ensure_loaded?(OpenApiSpex) do
         {[param | params], acc}
       end)
       |> then(fn {params, acc} -> {Enum.reverse(params), acc} end)
+    end
+
+    # Plug keeps only the last value of a repeated key (`?ids=1&ids=2`), and
+    # decodes a list only from `?ids[]=1&ids[]=2`, so array query parameters
+    # are documented under the bracketed name
+    defp query_param_name(name, schema) do
+      if Map.get(schema, :type) == :array do
+        name <> "[]"
+      else
+        name
+      end
     end
 
     @spec request_body(Route.t(), resource :: module) :: {nil | RequestBody.t(), map()}
@@ -2257,9 +2338,7 @@ if Code.ensure_loaded?(OpenApiSpex) do
       all_schemas = Map.merge(json_acc.schemas, multipart_acc.schemas)
 
       body =
-        if route.type == :route &&
-             (route.method in [:delete, :get] ||
-                Enum.empty?(json_body_schema.properties.data.properties)) do
+        if no_request_body?(route, json_body_schema) do
           nil
         else
           body_required =
@@ -2307,6 +2386,23 @@ if Code.ensure_loaded?(OpenApiSpex) do
 
       {body, all_schemas}
     end
+
+    defp no_request_body?(%{type: :route, method: method}, _json_body_schema)
+         when method in [:delete, :get],
+         do: true
+
+    defp no_request_body?(%{type: :route}, json_body_schema) do
+      Enum.empty?(json_body_schema.properties.data.properties)
+    end
+
+    # A post whose action takes all of its input from the path or query string
+    defp no_request_body?(%{type: :post}, json_body_schema) do
+      data = json_body_schema.properties.data.properties
+
+      Enum.empty?(data.attributes.properties) && Enum.empty?(data.relationships.properties)
+    end
+
+    defp no_request_body?(_route, _json_body_schema), do: false
 
     @spec request_body_schema(
             Route.t(),
@@ -2677,6 +2773,8 @@ if Code.ensure_loaded?(OpenApiSpex) do
                 items: items,
                 uniqueItems: true
               },
+              links: top_level_links_schema(),
+              jsonapi: %Schema{type: :object},
               included: included_resource_schemas(resource),
               meta: %Schema{
                 type: :object,
@@ -2715,6 +2813,8 @@ if Code.ensure_loaded?(OpenApiSpex) do
             additionalProperties: false,
             properties: %{
               data: data,
+              links: top_level_links_schema(),
+              jsonapi: %Schema{type: :object},
               included: included_resource_schemas(resource),
               meta: %Schema{
                 type: :object,
@@ -2725,6 +2825,14 @@ if Code.ensure_loaded?(OpenApiSpex) do
 
           {schema, acc}
       end
+    end
+
+    # A pagination link is null when there is no such page, as JSON:API requires.
+    defp top_level_links_schema do
+      %Schema{
+        type: :object,
+        additionalProperties: %Schema{type: :string, nullable: true}
+      }
     end
 
     defp item_reference(%{default_fields: nil}, resource, acc) do
@@ -3180,6 +3288,32 @@ if Code.ensure_loaded?(OpenApiSpex) do
 
     defp constraints_to_item_constraints(_, attribute_or_aggregate), do: attribute_or_aggregate
 
+    @bound_constraints [:min, :max, :greater_than, :less_than, :min_length, :max_length]
+
+    # Filter values aren't checked against the field's constraints (e.g.
+    # `greater_than: 500` is a valid filter on a field with `max: 100`), so
+    # their bounds don't belong in filter schemas
+    defp without_bound_constraints(%{constraints: constraints} = field)
+         when is_list(constraints) do
+      %{field | constraints: drop_bound_constraints(constraints)}
+    end
+
+    defp without_bound_constraints(field), do: field
+
+    defp drop_bound_constraints(constraints) do
+      constraints
+      |> Keyword.drop(@bound_constraints)
+      |> then(fn constraints ->
+        case constraints[:items] do
+          items when is_list(items) ->
+            Keyword.put(constraints, :items, drop_bound_constraints(items))
+
+          _ ->
+            constraints
+        end
+      end)
+    end
+
     defp get_expressable_types(operator_or_function, field_type, array_type?) do
       if :attributes
          |> operator_or_function.__info__()
@@ -3240,7 +3374,11 @@ if Code.ensure_loaded?(OpenApiSpex) do
       expressable_types = get_expressable_types(operator, type, array_type?)
 
       if Enum.any?(expressable_types, &(&1 == :same)) do
-        {schema, acc} = resource_attribute_type(attribute_or_aggregate, resource, acc)
+        {schema, acc} =
+          attribute_or_aggregate
+          |> without_bound_constraints()
+          |> resource_attribute_type(resource, acc)
+
         {[{operator.name(), schema}], acc}
       else
         type =
@@ -3370,10 +3508,15 @@ if Code.ensure_loaded?(OpenApiSpex) do
 
     defp add_null_for_non_required(%Schema{required: required} = schema)
          when is_list(required) do
+      add_null_for_nullable(schema, required)
+    end
+
+    # Makes every property whose key is not in `non_nil` nullable.
+    defp add_null_for_nullable(%Schema{} = schema, non_nil) do
       Map.update!(schema, :properties, fn
         properties when is_map(properties) ->
           Enum.reduce(properties, %{}, fn {key, value}, acc ->
-            if Enum.member?(required, key) do
+            if Enum.member?(non_nil, key) do
               Map.put(acc, key, value)
             else
               {description, value} =

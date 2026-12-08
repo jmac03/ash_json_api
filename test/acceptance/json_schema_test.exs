@@ -113,6 +113,10 @@ defmodule Test.Acceptance.JsonSchemaTest do
       )
     end
 
+    calculations do
+      calculate(:always_flag, :boolean, expr(true), public?: true, allow_nil?: false)
+    end
+
     relationships do
       belongs_to(:author, Test.Acceptance.JsonSchemaTest.Author, allow_nil?: false, public?: true)
     end
@@ -309,6 +313,7 @@ defmodule Test.Acceptance.JsonSchemaTest do
       post_schema = json_api["definitions"]["hidden-json-post"]
       attributes = post_schema["properties"]["attributes"]["properties"]
       relationships = post_schema["properties"]["relationships"]["properties"]
+      meta = post_schema["properties"]["meta"]
 
       assert Map.has_key?(attributes, "name")
       refute Map.has_key?(attributes, "secret")
@@ -317,6 +322,7 @@ defmodule Test.Acceptance.JsonSchemaTest do
 
       assert Map.has_key?(relationships, "visible_author")
       refute Map.has_key?(relationships, "hidden_author")
+      assert meta == %{"type" => "object", "additionalProperties" => true}
 
       hrefs = Enum.map(json_api["links"], & &1["href"])
       assert Enum.any?(hrefs, &String.contains?(&1, "/hidden_json_posts/{id}/visible_author"))
@@ -348,6 +354,15 @@ defmodule Test.Acceptance.JsonSchemaTest do
       refute Map.has_key?(create_relationships["properties"], "hidden_author")
       assert "visible_author" in create_relationships["required"]
       refute "hidden_author" in create_relationships["required"]
+    end
+
+    test "non-nil calculations are not nullable, and not required", %{json_api: json_api} do
+      attributes = json_api["definitions"]["post"]["properties"]["attributes"]
+
+      # Only present when requested with `fields[post]`, but never null.
+      refute Map.has_key?(attributes["properties"]["always_flag"], "anyOf")
+      refute "always_flag" in attributes["required"]
+      assert "name" in attributes["required"]
     end
 
     test "handles self-referential embedded resources without infinite loop" do
